@@ -2,7 +2,42 @@
 
 A Model Context Protocol (MCP) server that provides powerful image processing tools for Claude Code. This server implements three main functionalities: downloading toy-related images from the web, resizing images, and removing backgrounds from images.
 
-- Anthropic MCP Pythone SDK Github repo: https://github.com/modelcontextprotocol/python-sdk?tab=readme-ov-file
+- Anthropic MCP Python SDK Github repo: https://github.com/modelcontextprotocol/python-sdk?tab=readme-ov-file
+
+---
+
+## Session Prompts & Workflow
+
+The following prompts were used in this project to demonstrate the image processing pipeline. Each prompt drove a real Claude Code session.
+
+### Prompt 1 — Full image pipeline
+```
+Download 3 different random pictures of single squid. Resize below 150px either
+the width or the length. Remove the background and store as png named with
+suffix "_rembg".
+```
+**What happened:**
+- DuckDuckGo search was rate-limited (403), so images were fetched directly from Wikimedia Commons using its public API.
+- 3 squid images downloaded: Bigfin reef squid, Gould's flying squid, Loligo vulgaris.
+- All 3 resized to max 150px on the longest side with aspect ratio preserved.
+- Background removal attempted — server kept disconnecting (see Prompt 2).
+
+### Prompt 2 — Bug investigation & fix
+```
+Check why image background removal on the 3 squid images are taking so long
+and fix the bug. Verify after fix the bug.
+```
+**Root causes found and fixed:**
+
+| # | Bug | Fix |
+|---|-----|-----|
+| 1 | `new_session()` and `remove()` are synchronous/CPU-bound but called directly inside `async def`, blocking the entire asyncio event loop and starving MCP keepalives | Wrapped rembg work in `asyncio.to_thread()` so the event loop stays alive during processing |
+| 2 | `rembg` was installed without its `[cpu]` extra, so `onnxruntime` was missing — causing a hard crash on first use | Changed `rembg>=2.0.50` → `rembg[cpu]>=2.0.50` in `requirements.txt` |
+| 3 | The u2net model (~176MB) was downloaded from the internet on every cold container start, making the first call very slow and compounding the blocked-loop problem | Added a `RUN python -c "from rembg import new_session; new_session('u2net')"` step in `Dockerfile` to bake the model into the image at build time |
+
+**Outcome:** All 3 background removals completed successfully in parallel after the rebuild.
+
+---
 
 ## Features
 
@@ -145,7 +180,8 @@ mcp-toy-image-tools/
 - **Pillow**: Python Imaging Library for image processing
 - **requests**: HTTP client for downloading images
 - **duckduckgo-search**: DuckDuckGo search API client
-- **torch/torchvision**: PyTorch for AI model inference
+- **rembg[cpu]**: AI background removal (includes `onnxruntime` for CPU inference)
+- **numpy**: Numerical operations required by rembg
 
 ### System Dependencies (Docker only)
 - OpenGL libraries for image processing
@@ -176,9 +212,11 @@ mcp-toy-image-tools/
    - Some images may be blocked by the source website
    - The tool automatically retries with additional results
 
-3. **Background removal model download:**
-   - First use may take longer as AI models are downloaded
-   - Ensure sufficient disk space (~100MB+ for models)
+3. **Background removal MCP server disconnects or times out:**
+   - This was caused by `new_session()` and `remove()` blocking the asyncio event loop.
+   - Fixed by running rembg in a thread: `await asyncio.to_thread(_process)` in `server.py`.
+   - Also ensure `rembg[cpu]` (not just `rembg`) is in `requirements.txt` so `onnxruntime` is present.
+   - The u2net model is now pre-downloaded at Docker build time — no runtime network fetch needed.
 
 4. **Permission errors (Docker):**
    - Ensure volume mount directories have proper permissions
@@ -211,28 +249,24 @@ docker run --rm -i -e LOG_LEVEL=DEBUG mcp-toy-image-tools-server
 
 ### Adding New Tools
 
-To add new image processing tools:
+The server uses FastMCP's `@mcp.tool()` decorator pattern. To add a new tool:
 
-1. **Define the tool in `handle_list_tools()`:**
+1. **Define an async function decorated with `@mcp.tool()` in `server.py`:**
    ```python
-   Tool(
-       name="your_new_tool",
-       description="Description of what it does",
-       inputSchema={...}
-   )
+   @mcp.tool()
+   async def your_new_tool(image_path: str, param: str = "default") -> str:
+       """Short description shown in Claude Code tool list."""
+       # For CPU-bound or blocking work, use asyncio.to_thread():
+       def _process():
+           # heavy work here
+           return result
+       return await asyncio.to_thread(_process)
    ```
 
-2. **Implement the handler in `handle_call_tool()`:**
-   ```python
-   elif name == "your_new_tool":
-       return await your_new_tool_function(arguments)
-   ```
-
-3. **Add the async function implementation:**
-   ```python
-   async def your_new_tool_function(arguments: dict[str, Any]) -> list[TextContent]:
-       # Implementation here
-       pass
+2. **Rebuild the Docker image and reconnect:**
+   ```bash
+   docker build -t mcp-toy-image-tools-server .
+   # Then /mcp → Reconnect in Claude Code
    ```
 
 ### Testing

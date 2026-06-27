@@ -43,6 +43,9 @@ RUN chown -R mcp-user:mcp-user /app
 # Switch to non-root user
 USER mcp-user
 
+# Pre-download rembg u2net model so runtime calls don't block on a network fetch
+RUN python -c "from rembg import new_session; new_session('u2net')"
+
 # Set the entry point with signal handling
 ENTRYPOINT ["python", "-u", "server.py"]
 

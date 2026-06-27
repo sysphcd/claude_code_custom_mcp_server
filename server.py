@@ -153,5 +153,59 @@ async def resize_image(image_path: str, width: int, height: int, output_path: Op
     except Exception as e:
         return f"Error resizing image: {str(e)}"
 
+@mcp.tool()
+async def remove_background_as_png(
+    image_path: str,
+    output_path: Optional[str] = None,
+    model: str = "u2net"
+) -> str:
+    """Remove image background using AI, outputting a PNG with transparent background.
+
+    Models:
+    - u2net: General purpose, best quality (default)
+    - u2netp: Lightweight, faster
+    - silueta: Optimized for people/silhouettes
+    - isnet-general-use: High-accuracy general use
+    """
+    VALID_MODELS = {"u2net", "u2netp", "silueta", "isnet-general-use"}
+    if model not in VALID_MODELS:
+        return f"Error: Invalid model '{model}'. Choose from: {', '.join(sorted(VALID_MODELS))}"
+
+    if not os.path.exists(image_path):
+        return f"Error: Image file not found: {image_path}"
+
+    try:
+        from rembg import remove, new_session
+
+        if not output_path:
+            name = os.path.splitext(image_path)[0]
+            output_path = f"{name}_rembg.png"
+
+        # Run blocking CPU-bound rembg work in a thread so the event loop stays alive
+        def _process():
+            session = new_session(model)
+            with Image.open(image_path) as img:
+                size = img.size
+                result = remove(img, session=session)
+                if result.mode != "RGBA":
+                    result = result.convert("RGBA")
+                result.save(output_path, "PNG")
+                return size
+
+        original_size = await asyncio.to_thread(_process)
+
+        return (
+            f"Background removed successfully!\n"
+            f"Model used: {model}\n"
+            f"Original size: {original_size[0]}x{original_size[1]}\n"
+            f"Saved to: {output_path}"
+        )
+
+    except ImportError:
+        return "Error: rembg library not available. Install with: pip install rembg"
+    except Exception as e:
+        return f"Error removing background: {str(e)}"
+
+
 if __name__ == "__main__":
     mcp.run()
